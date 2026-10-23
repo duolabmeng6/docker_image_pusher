@@ -19,7 +19,7 @@ jobs:
 
   build:
     name: Pull
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: Before freeing up disk space
       run: |
@@ -33,13 +33,13 @@ jobs:
       uses: easimon/maximize-build-space@master
       with:
 
-        root-reserve-mb: 2048
+        # 为 runner 日志、工具和系统临时文件保留空间
+        root-reserve-mb: 8192
         swap-size-mb: 128
         remove-dotnet: 'true'
         remove-haskell: 'true'
-        # 如果空间还是不够用，可以把以下开启，清理出更多空间
-        # remove-android: 'true'
-        # remove-codeql: 'true'
+        remove-android: 'true'
+        remove-codeql: 'true'
         build-mount-path: '/var/lib/docker/'
 
     - name: Restart docker
@@ -55,12 +55,11 @@ jobs:
     - name: Checkout Code
       uses: actions/checkout@v4
 
-    - name: Docker Setup Buildx
-      uses: docker/setup-buildx-action@v3
-
     - name: Build and push multi-arch images to Aliyun
       run: |
-        docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
+        printf '%s' "$ALIYUN_REGISTRY_PASSWORD" | docker login --username "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+        docker info
+        docker system df
 
         # 启用 Docker 实验性功能以支持 manifest 命令
         export DOCKER_CLI_EXPERIMENTAL=enabled
@@ -130,7 +129,9 @@ jobs:
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="
-            docker rmi $image
+            # 两个标签都删除后，镜像层才能释放；远端临时标签仍用于合并 manifest。
+            docker image rm "$image" "$temp_image"
+            docker system df
             echo "磁盘空间清理完毕"
             echo "=============================================================================="
             df -hT
@@ -153,10 +154,13 @@ jobs:
 
                 echo "多架构镜像 $target_image_name 创建完成"
 
-                # 清理临时镜像
-                for temp_img in ${temp_images[*]}; do
-                    echo "清理临时镜像: $temp_img"
-                    docker rmi $temp_img || true
-                done
+                # 本地镜像已在每次推送后清理；manifest 使用仓库中的临时标签。
             fi
         done
+
+    - name: Disk usage diagnostics
+      if: always()
+      run: |
+        df -hT
+        df -i
+        docker system df || true
