@@ -1,0 +1,114 @@
+"""Mirror selected platforms without pulling image layers into Docker."""
+import json
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+
+def read_images(lines):
+    images = {}
+    targets = {}
+    in_group = False
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("MULTI_ARCH_GROUP:"):
+            in_group = True
+            continue
+        if not in_group:
+            continue
+        match = re.fullmatch(r"--platform(?:=|\s+)(\S+)\s+([^@\s]+)", line)
+        if not match or match[2].startswith("-") or ":" not in match[2].split("/")[-1]:
+            raise ValueError(f"images.txt 第 {number} 行格式错误: {line}")
+        platform, image = match.groups()
+        target = image.replace("/", "-")
+        if targets.setdefault(target, image) != image:
+            raise ValueError(f"多个镜像对应同一个目标: {target}")
+        images.setdefault(image, set()).add(platform)
+    return images
+
+
+def inspect(ref, allow_missing=False):
+    result = subprocess.run(
+        ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        error = result.stderr.strip()
+        if allow_missing and (error.endswith(": not found") or "manifest unknown" in error.lower()):
+            return {}
+        raise RuntimeError(f"{ref}: {error}")
+    return json.loads(result.stdout)
+
+
+def select_digests(index, platforms):
+    digests = {}
+    for platform in sorted(platforms):
+        matches = []
+        for item in index.get("manifests", []):
+            p = item.get("platform", {})
+            base = f"{p.get('os')}/{p.get('architecture')}"
+            if platform in (base, base + "/" + p.get("variant", "")):
+                matches.append(item["digest"])
+        if len(matches) != 1:
+            raise ValueError(f"{platform} 匹配到 {len(matches)} 个清单，请检查平台及 variant")
+        digests[platform] = matches[0]
+    return digests
+
+
+def matches_target(index, wanted):
+    # Buildx 可能同时复制构建证明，它们不属于可运行的平台。
+    platforms = [
+        item for item in index.get("manifests", [])
+        if item.get("annotations", {}).get("vnd.docker.reference.type") != "attestation-manifest"
+    ]
+    if len(platforms) != len(wanted):
+        return False
+    try:
+        return select_digests({"manifests": platforms}, wanted) == wanted
+    except ValueError:
+        return False
+
+
+def sync(image, platforms, prefix):
+    target = prefix + "/" + image.replace("/", "-")
+    wanted = select_digests(inspect(image), platforms)
+    if matches_target(inspect(target, allow_missing=True), wanted):
+        print(f"跳过 {image}，摘要一致", flush=True)
+        return
+
+    # 固定到查询时的摘要，防止复制期间源标签更新。
+    repository = image.rsplit(":", 1)[0]
+    sources = [f"{repository}@{digest}" for digest in wanted.values()]
+    print(f"同步 {image}", flush=True)
+    subprocess.run(
+        ["docker", "buildx", "imagetools", "create", "--tag", target, *sources],
+        check=True,
+    )
+    if not matches_target(inspect(target), wanted):
+        raise RuntimeError("同步后平台或摘要不一致")
+    print(f"已验证 {image}", flush=True)
+
+
+def main():
+    images = read_images(Path("images.txt").read_text(encoding="utf-8").splitlines())
+    prefix = os.environ["ALIYUN_REGISTRY"] + "/" + os.environ["ALIYUN_NAME_SPACE"]
+    failed = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {pool.submit(sync, image, platforms, prefix): image
+                for image, platforms in images.items()}
+        for job in as_completed(jobs):
+            try:
+                job.result()
+            except Exception as exc:
+                failed.append(jobs[job])
+                print(f"同步失败 {jobs[job]}: {exc}", flush=True)
+    if failed:
+        raise SystemExit("失败镜像: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

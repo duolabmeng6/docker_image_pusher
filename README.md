@@ -76,9 +76,19 @@ docker run -d \
   registry.cn-hangzhou.aliyuncs.com/llcache/caddy:2-alpine
 ```
 
-### 定时执行
-修改/.github/workflows/docker.yaml文件<br>
-添加 schedule即可定时执行(此处cron使用UTC时区)
+### 增量转存
+
+工作流每次并发处理最多 3 个镜像。脚本读取源镜像的多架构清单，按配置的平台对比阿里云中的摘要。平台和摘要全部一致时直接跳过。首次同步、平台增减或摘要变化时，脚本使用 Docker Buildx 按摘要复制指定平台，再检查目标清单。源镜像需要提供多架构清单，且每个指定平台都能唯一匹配。
+
+首次切换到新版时，旧流程生成的摘要可能不同，需要重新同步一次。新版不再创建临时标签，也不会删除已有的远端标签。
+
+### 触发方式
+
+- 推送到 `main` 且修改了 `images.txt`、`mirror.py` 或 `.github/workflows/docker.yaml` 时执行。
+- 每周日北京时间 10:00 自动检查上游更新，可在工作流中修改 UTC 定时表达式。
+- 也可以在 Actions 页面手动运行 Docker 工作流。
+
+使用 `python3 -m unittest` 运行离线测试，无需仓库凭证。
 
 # 打赏
 ![alt text](image.png)
