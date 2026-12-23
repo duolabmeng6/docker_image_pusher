@@ -86,7 +86,7 @@ def sync(image, platforms, prefix):
     print(f"同步 {image}", flush=True)
     subprocess.run(
         ["docker", "buildx", "imagetools", "create", "--tag", target, *sources],
-        check=True,
+        check=True, stderr=subprocess.PIPE, text=True,
     )
     if not matches_target(inspect(target), wanted):
         raise RuntimeError("同步后平台或摘要不一致")
@@ -127,7 +127,13 @@ def sync_batch(images, prefix):
                 job.result()
             except Exception as exc:
                 failed.append(jobs[job])
-                print(f"同步失败 {jobs[job]}: {exc}", flush=True)
+                reason = getattr(exc, "stderr", None) or str(exc)
+                reason = re.sub(r"\?\S+", "?[redacted]", reason)
+                reason = " ".join(reason.split())[-650:].replace(prefix, "[target]")
+                message = f"同步失败 {jobs[job]}: {reason}"
+                if os.getenv("GITHUB_ACTIONS") == "true":
+                    message = "::error::" + message.replace("%", "%25")
+                print(message, flush=True)
     return failed
 
 
