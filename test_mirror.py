@@ -60,3 +60,50 @@ class MirrorTests(unittest.TestCase):
     def test_missing_platform(self):
         with self.assertRaises(ValueError):
             mirror.select_digests({"manifests": [AMD]}, PLATFORMS)
+
+
+@patch.dict("os.environ", ALIYUN_REGISTRY="host", ALIYUN_NAME_SPACE="ns")
+class PriorityTests(unittest.TestCase):
+    @patch("mirror.subprocess.check_output")
+    def test_push_uses_before_sha(self, output):
+        output.return_value = "MULTI_ARCH_GROUP:x:1\n--platform=linux/amd64 x:1"
+        with patch.dict("os.environ", BEFORE_SHA="a" * 40):
+            self.assertEqual(mirror.previous_images({}), {"x:1": {"linux/amd64"}})
+        self.assertEqual(output.call_args.args[0], ["git", "show", "a" * 40 + ":images.txt"])
+
+    @patch("mirror.subprocess.check_output")
+    def test_manual_run_and_missing_history(self, output):
+        output.side_effect = ["b" * 40, mirror.subprocess.CalledProcessError(1, "git")]
+        with patch.dict("os.environ", BEFORE_SHA=""):
+            self.assertEqual(mirror.previous_images({}), {})
+        self.assertEqual(output.call_args.args[0][-1], "b" * 40 + "^:images.txt")
+
+    @patch("mirror.previous_images")
+    @patch("mirror.Path.read_text")
+    @patch("mirror.sync")
+    def test_changed_first_and_failure_does_not_block_rest(self, sync, read, previous):
+        previous.return_value = {"old:1": PLATFORMS, "app:1": PLATFORMS,
+                                 "extra:1": {"linux/amd64"}}
+        read.return_value = """MULTI_ARCH_GROUP:old:1
+--platform=linux/arm64 old:1
+--platform=linux/amd64 old:1
+MULTI_ARCH_GROUP:extra:1
+--platform=linux/amd64 extra:1
+--platform=linux/arm64 extra:1
+MULTI_ARCH_GROUP:app:2
+--platform=linux/amd64 app:2"""
+        sync.side_effect = [RuntimeError("denied"), None, None]
+        with self.assertRaises(SystemExit):
+            mirror.main()
+        names = [call.args[0] for call in sync.call_args_list]
+        self.assertCountEqual(names[:2], ["app:2", "extra:1"])
+        self.assertEqual(names[2:], ["old:1"])
+
+    @patch("mirror.subprocess.check_output")
+    def test_script_only_push_prioritizes_latest_image_change(self, output):
+        output.side_effect = ["MULTI_ARCH_GROUP:a:1\n--platform=linux/amd64 a:1",
+                              "b" * 40, "MULTI_ARCH_GROUP:a:0\n--platform=linux/amd64 a:0"]
+        with patch.dict("os.environ", BEFORE_SHA="a" * 40):
+            old = mirror.previous_images({"a:1": {"linux/amd64"}})
+        self.assertEqual(old, {"a:0": {"linux/amd64"}})
+        self.assertEqual(output.call_args.args[0][-1], "b" * 40 + "^:images.txt")

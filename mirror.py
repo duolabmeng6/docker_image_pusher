@@ -93,9 +93,31 @@ def sync(image, platforms, prefix):
     print(f"已验证 {image}", flush=True)
 
 
-def main():
-    images = read_images(Path("images.txt").read_text(encoding="utf-8").splitlines())
-    prefix = os.environ["ALIYUN_REGISTRY"] + "/" + os.environ["ALIYUN_NAME_SPACE"]
+def images_at(revision):
+    data = subprocess.check_output(
+        ["git", "show", revision + ":images.txt"], text=True, stderr=subprocess.PIPE
+    )
+    return read_images(data.splitlines())
+
+
+def previous_images(current):
+    # push 可能包含多个提交。无清单变化时参考最近一次清单变更。
+    before = os.getenv("BEFORE_SHA", "")
+    try:
+        if re.fullmatch(r"[0-9a-f]{40}", before) and before != "0" * 40:
+            previous = images_at(before)
+            if previous != current:
+                return previous
+        latest = subprocess.check_output(
+            ["git", "log", "-1", "--format=%H", "--", "images.txt"], text=True
+        ).strip()
+        return images_at(latest + "^") if latest else {}
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        print("无法读取旧清单，检查全部镜像", flush=True)
+        return {}
+
+
+def sync_batch(images, prefix):
     failed = []
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = {pool.submit(sync, image, platforms, prefix): image
@@ -106,6 +128,23 @@ def main():
             except Exception as exc:
                 failed.append(jobs[job])
                 print(f"同步失败 {jobs[job]}: {exc}", flush=True)
+    return failed
+
+
+def main():
+    images = read_images(Path("images.txt").read_text(encoding="utf-8").splitlines())
+    prefix = os.environ["ALIYUN_REGISTRY"] + "/" + os.environ["ALIYUN_NAME_SPACE"]
+    previous = previous_images(images)
+    priority = {name: platforms for name, platforms in images.items()
+                if previous.get(name) != platforms}
+    remaining = {name: platforms for name, platforms in images.items() if name not in priority}
+    failed = []
+    if priority:
+        print("优先同步清单变更: " + ", ".join(priority), flush=True)
+        failed.extend(sync_batch(priority, prefix))
+    if remaining:
+        print("检查其余镜像的上游更新", flush=True)
+        failed.extend(sync_batch(remaining, prefix))
     if failed:
         raise SystemExit("失败镜像: " + ", ".join(failed))
 
