@@ -107,3 +107,24 @@ MULTI_ARCH_GROUP:app:2
             old = mirror.previous_images({"a:1": {"linux/amd64"}})
         self.assertEqual(old, {"a:0": {"linux/amd64"}})
         self.assertEqual(output.call_args.args[0][-1], "b" * 40 + "^:images.txt")
+
+
+class CompatibilityTests(unittest.TestCase):
+    @patch("mirror.subprocess.run")
+    def test_rejected_attestation(self, run):
+        error = "unknown manifest class for application/vnd.oci.empty.v1+json"
+        run.side_effect = [mirror.subprocess.CalledProcessError(1, "docker", stderr=error),
+                           None, None, None]
+        mirror.copy_platforms("host/ns/app:2", ["app@sha256:a", "app@sha256:b"])
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["skopeo", "copy", "--preserve-digests", "docker://app@sha256:a",
+                          "docker://host/ns/app@sha256:a"])
+        self.assertEqual(run.call_args.args[0][-2:],
+                         ["host/ns/app@sha256:a", "host/ns/app@sha256:b"])
+
+    @patch("mirror.subprocess.run")
+    def test_no_fallback_on_auth_failure(self, run):
+        run.side_effect = mirror.subprocess.CalledProcessError(1, "docker", stderr="denied")
+        with self.assertRaises(mirror.subprocess.CalledProcessError):
+            mirror.copy_platforms("host/ns/app:2", ["app@sha256:a"])
+        run.assert_called_once()

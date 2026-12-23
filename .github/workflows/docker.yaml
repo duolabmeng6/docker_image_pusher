@@ -26,7 +26,7 @@ jobs:
       ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
       ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false

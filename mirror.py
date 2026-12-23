@@ -73,6 +73,34 @@ def matches_target(index, wanted):
         return False
 
 
+def create_index(target, sources):
+    subprocess.run(
+        ["docker", "buildx", "imagetools", "create", "--tag", target, *sources],
+        check=True, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def copy_platforms(target, sources):
+    try:
+        create_index(target, sources)
+    except subprocess.CalledProcessError as exc:
+        # 部分 ACR 仓库拒绝 Buildx 自动附加的 OCI 构建证明。
+        if "unknown manifest class for application/vnd.oci.empty.v1+json" not in (exc.stderr or ""):
+            raise
+        print("目标仓库不支持 OCI 构建证明，按摘要复制平台镜像", flush=True)
+        repository = target.rsplit(":", 1)[0]
+        local_sources = []
+        for source in sources:
+            destination = repository + "@" + source.rsplit("@", 1)[1]
+            subprocess.run(
+                ["skopeo", "copy", "--preserve-digests", "docker://" + source,
+                 "docker://" + destination],
+                check=True, stderr=subprocess.PIPE, text=True,
+            )
+            local_sources.append(destination)
+        create_index(target, local_sources)
+
+
 def sync(image, platforms, prefix):
     target = prefix + "/" + image.replace("/", "-")
     wanted = select_digests(inspect(image), platforms)
@@ -84,10 +112,7 @@ def sync(image, platforms, prefix):
     repository = image.rsplit(":", 1)[0]
     sources = [f"{repository}@{digest}" for digest in wanted.values()]
     print(f"同步 {image}", flush=True)
-    subprocess.run(
-        ["docker", "buildx", "imagetools", "create", "--tag", target, *sources],
-        check=True, stderr=subprocess.PIPE, text=True,
-    )
+    copy_platforms(target, sources)
     if not matches_target(inspect(target), wanted):
         raise RuntimeError("同步后平台或摘要不一致")
     print(f"已验证 {image}", flush=True)
